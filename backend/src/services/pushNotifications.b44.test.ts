@@ -134,12 +134,8 @@ describe('B45: notices that are not orders do not ring like an order', () => {
     await notificationService.notifyShopkeeperNewOrder('s1', 'o1', 'NN-1');
     await notificationService.notifyShopkeeperOrderCancelled('s1', 'o1', 'NN-1');
     await notificationService.notifyRiderOrderOffer('r1', ['o1']);
-    // A new order also sends a data-only push first (lock-screen ring, see
-    // notification.lockscreen.test.ts); it has no title and no channel.
-    const shown = sent.filter((m) => 'title' in m);
-    expect(sent).toHaveLength(4);
-    expect(shown).toHaveLength(3);
-    for (const m of shown) expect(m.channelId).toBe('orders_v2');
-    expect(shown[0].sound).toBe('order_chime.wav');
+    expect(sent).toHaveLength(3);
+    for (const m of sent) expect(m.channelId).toBe('orders_v2');
+    expect(sent[0].sound).toBe('order_chime.wav');
   });
 });
