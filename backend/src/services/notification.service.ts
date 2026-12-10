@@ -103,6 +103,28 @@ export class NotificationService {
     channelId: string | null = ORDER_ALERT_CHANNEL_ID
   ) {
     if (!expoPushToken?.startsWith('ExponentPushToken')) return;
+    await this.postExpoMessage(
+      { to: expoPushToken, sound, title, body, data, ...(channelId ? { channelId } : {}), priority: EXPO_PUSH_PRIORITY },
+      staleTokenTarget
+    );
+  }
+
+  /**
+   * A data-only push: no title, body or sound, so Android shows nothing
+   * itself and hands it to the app, even when the app is closed. The
+   * shopkeeper app's background task (lib/backgroundNotifications.ts) turns a
+   * data-only "new_order" into the full-screen ringing alert on the lock
+   * screen. A push with a title never reaches that task: Android shows it as
+   * a plain banner, so the lock-screen ring depended on the app's own polling,
+   * which Android pauses once the phone is locked. High priority, or Android
+   * may hold a data message back while the phone dozes. Never throws.
+   */
+  async sendExpoDataPush(expoPushToken: string, data: object, staleTokenTarget?: StaleTokenTarget) {
+    if (!expoPushToken?.startsWith('ExponentPushToken')) return;
+    await this.postExpoMessage({ to: expoPushToken, data, priority: EXPO_PUSH_PRIORITY, _contentAvailable: true }, staleTokenTarget);
+  }
+
+  private async postExpoMessage(message: object, staleTokenTarget?: StaleTokenTarget) {
     try {
       const { json } = await fetchJsonWithTimeout<any>('Expo push', EXPO_PUSH_URL, {
         method: 'POST',
@@ -111,7 +133,7 @@ export class NotificationService {
           'Accept-encoding': 'gzip, deflate',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ to: expoPushToken, sound, title, body, data, ...(channelId ? { channelId } : {}), priority: EXPO_PUSH_PRIORITY }),
+        body: JSON.stringify(message),
       }, UPSTREAM_TIMEOUTS_MS.expoPush);
       const ticket = json?.data;
       if (ticket?.status === 'error') {
@@ -410,7 +432,13 @@ export class NotificationService {
     await this.persistNotification('store', storeId, 'new_order', title, body, { orderId, storeId });
 
     if (store?.expo_push_token && (await this.isShopkeeperNotificationEnabled(store.owner_id, 'newOrders'))) {
-      await this.sendExpoPush(store.expo_push_token, title, body, { orderId, storeId, type: 'new_order' }, 'order_chime.wav', { table: 'stores', idColumn: 'id', idValue: storeId });
+      const staleToken = { table: 'stores' as const, idColumn: 'id', idValue: storeId };
+      // First the data-only copy, which makes the app ring full screen on the
+      // lock screen (see sendExpoDataPush); then the usual banner, which still
+      // shows if the phone keeps the app from running in the background.
+      // The app removes the banner once its ringing alert is up.
+      await this.sendExpoDataPush(store.expo_push_token, { orderId, storeId, type: 'new_order', title, body }, staleToken);
+      await this.sendExpoPush(store.expo_push_token, title, body, { orderId, storeId, type: 'new_order' }, 'order_chime.wav', staleToken);
     }
   }
 
