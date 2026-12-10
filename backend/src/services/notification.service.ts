@@ -12,6 +12,19 @@ const EXPO_PUSH_URL = 'https://exp.host/--/api/v2/push/send';
 // sound/vibration/importance the apps already set up.
 const ORDER_ALERT_CHANNEL_ID = 'orders_v2';
 
+// Expo's default priority is "normal" on Android, which FCM may hold back
+// while the phone is idle (Doze) or the app is not running, so a new order
+// could reach a shop or rider minutes late, or after the offer had expired.
+// "high" lets the push wake the device and arrive at once. Reported in
+// testing as "no order when the app is swiped away" (2026-12-02).
+export const EXPO_PUSH_PRIORITY = 'high';
+
+/** "Order Cancelled" → "Order Cancelled · #NN1234"; unchanged when the order has no code. */
+export function customerOrderTitle(title: string, orderCode: string | null | undefined): string {
+  const code = typeof orderCode === 'string' ? orderCode.trim() : '';
+  return code ? `${title} · #${code}` : title;
+}
+
 // Mirrors the Twilio init guard in auth.controller.ts: only construct a real
 // client if a key is actually configured, so a missing key degrades to a
 // logged no-op instead of crashing the process on startup.
@@ -98,7 +111,7 @@ export class NotificationService {
           'Accept-encoding': 'gzip, deflate',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ to: expoPushToken, sound, title, body, data, ...(channelId ? { channelId } : {}) }),
+        body: JSON.stringify({ to: expoPushToken, sound, title, body, data, ...(channelId ? { channelId } : {}), priority: EXPO_PUSH_PRIORITY }),
       }, UPSTREAM_TIMEOUTS_MS.expoPush);
       const ticket = json?.data;
       if (ticket?.status === 'error') {
@@ -194,7 +207,7 @@ export class NotificationService {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(chunk.map((r) => ({
-            to: r.token, sound, title, body, data, ...(channelId ? { channelId } : {}),
+            to: r.token, sound, title, body, data, priority: EXPO_PUSH_PRIORITY, ...(channelId ? { channelId } : {}),
           }))),
         }, UPSTREAM_TIMEOUTS_MS.expoPush);
         // Request-level failure (bad payload, Expo-side 4xx/5xx): no tickets at all.
@@ -775,11 +788,14 @@ export class NotificationService {
     if (!customer) return;
 
     const orderRef = order.order_code ? `#${order.order_code}` : '';
+    // The order's number in the title, so a customer with more than one
+    // order (or an old duplicate being cancelled) can tell which one it is.
+    const shownTitle = customerOrderTitle(title, order.order_code);
 
-    await this.persistNotification('customer', order.customer_id, type, title, body, { orderId });
+    await this.persistNotification('customer', order.customer_id, type, shownTitle, body, { orderId });
 
     if (customer.expo_push_token && (await this.isCustomerNotificationEnabled(order.customer_id, 'orderUpdates'))) {
-      await this.sendExpoPush(customer.expo_push_token, title, body, { orderId, type: 'order_status' }, 'order_chime.wav', { table: 'app_users', idColumn: 'id', idValue: order.customer_id });
+      await this.sendExpoPush(customer.expo_push_token, shownTitle, body, { orderId, type: 'order_status' }, 'order_chime.wav', { table: 'app_users', idColumn: 'id', idValue: order.customer_id });
     }
 
     // Most customers won't have an email on file yet (signup is phone-only) —
