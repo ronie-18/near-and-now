@@ -432,10 +432,11 @@ export class NotificationService {
   // keep prepping a cancelled order until that happened to refetch. Mirrors
   // notifyShopkeeperNewOrder's shape/gating (reuses the 'newOrders'
   // preference category rather than adding a new one for a single push type).
-  async notifyShopkeeperOrderCancelled(storeId: string, orderId: string, orderCode: string) {
+  // `by` is left out when nobody cancelled it by hand (B66: it always said "by the customer").
+  async notifyShopkeeperOrderCancelled(storeId: string, orderId: string, orderCode: string, by?: 'customer' | 'admin') {
     const { store, atStore } = await this.storeForShopkeeperNotification(storeId);
     const title = 'Order Cancelled';
-    const body = `Order #${orderCode}${atStore} was cancelled by the customer — no need to prepare it.`;
+    const body = `Order #${orderCode}${atStore} was cancelled${by === 'customer' ? ' by the customer' : by === 'admin' ? ' by Near & Now' : ''} — no need to prepare it.`;
 
     await this.persistNotification('store', storeId, 'order_cancelled', title, body, { orderId, storeId });
 

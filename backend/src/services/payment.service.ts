@@ -256,10 +256,15 @@ export class PaymentService {
       razorpayOrderId: order.id,
       amount: order.amount
     });
+    return this.additionCheckout(order.id, order.amount, order.currency);
+  }
+
+  /** What the app needs to open the payment sheet for an add-on's Razorpay order. */
+  additionCheckout(razorpayOrderId: string, amountPaise: number, currency = 'INR') {
     return {
-      razorpay_order_id: order.id,
-      amount: order.amount,
-      currency: order.currency,
+      razorpay_order_id: razorpayOrderId,
+      amount: amountPaise,
+      currency,
       key_id: RAZORPAY_KEY_ID,
       razorpay_mode: RAZORPAY_KEY_ID.startsWith('rzp_test_') ? ('test' as const) : ('live' as const)
     };

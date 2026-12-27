@@ -223,7 +223,7 @@ describe('admin status override', () => {
     });
     const res = mockRes();
     await new OrdersController().updateOrderStatus({ params: { orderId: 'o1' }, body: { status: 'order_cancelled', notes: 'duplicate' } } as unknown as Request, res as never);
-    expect(cancel).toHaveBeenCalledWith('o1', { reason: 'Cancelled by admin: duplicate', allowDriverAssigned: true });
+    expect(cancel).toHaveBeenCalledWith('o1', { reason: 'Cancelled by admin: duplicate', allowDriverAssigned: true, cancelledBy: 'admin' });
     expect(fake.on('customer_orders', 'update')).toHaveLength(0);
     expect(fake.on('store_orders', 'update')).toHaveLength(0);
     expect(res.body).toMatchObject({ success: true });

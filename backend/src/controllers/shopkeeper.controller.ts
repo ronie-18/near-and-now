@@ -13,6 +13,7 @@ import { runLooseDailyJobs } from '../services/loosePrices.service.js';
 import { isPastPickup } from '../utils/orderStages.js';
 import { billAfterDroppedLines } from '../utils/codBill.js';
 import { stableUuid } from '../utils/stableId.js';
+import { owedAfterBillDrop, readPaidAddOns, type PaidAddOn } from '../services/addOnRefunds.js';
 
 declare module 'express' {
   interface Request {
@@ -1006,6 +1007,9 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
   // order addition (which adds to total_amount) is never overwritten.
   let codBillReduced = false;
   let takenOffBill = refundAmount;
+  // B64: an add-on was paid online, so dropping it can owe more than the cash still to pay.
+  let addOnOwed = 0;
+  let addOnPaymentId: string | null = null;
   // B51: when these were the last items, the order is about to be cancelled (settleOrderAfterReallocation). Its bill
   // stays as it was: reduced, a cancelled order read "Total ₹15", the fees of an order that never happened.
   let nothingLeft = false;
@@ -1029,13 +1033,9 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
       const oldTotal = Number((current as any).total_amount) || 0;
       const oldSubtotal = Number((current as any).subtotal_amount) || 0;
       const oldDiscount = Math.max(0, Number((current as any).discount_amount) || 0);
-      const { data: paidAddOns, error: addOnsErr } = await supabaseAdmin
-        .from('order_addition_requests')
-        .select('subtotal_amount')
-        .eq('customer_order_id', orderId)
-        .eq('status', 'paid');
+      const { data: paidAddOns, error: addOnsErr } = await readPaidAddOns(orderId);
       if (addOnsErr) console.error('flagUnresolvableItemsForRefund: could not read paid add-ons (rounding the whole bill):', addOnsErr, { orderId });
-      const paidOnline = ((paidAddOns || []) as Array<{ subtotal_amount: number | string }>).reduce((sum, a) => sum + (Number(a.subtotal_amount) || 0), 0);
+      const paidOnline = ((paidAddOns || []) as PaidAddOn[]).reduce((sum, a) => sum + (Number(a.subtotal_amount) || 0), 0);
       const bill = billAfterDroppedLines({ total: oldTotal, subtotal: oldSubtotal, discount: oldDiscount }, grossAmount, discountGivenBack, paidOnline);
       // subtotal - discount + fees = total stays true: the subtotal loses the
       // lines' full price, the discount loses their share of the coupon, and
@@ -1056,7 +1056,11 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
         break;
       }
       codBillReduced = !!swapped?.length;
-      if (codBillReduced) takenOffBill = oldTotal - bill.total;
+      if (codBillReduced) {
+        takenOffBill = oldTotal - bill.total;
+        addOnOwed = owedAfterBillDrop(paidOnline, oldTotal, bill.total);
+        addOnPaymentId = ((paidAddOns || []) as PaidAddOn[]).find((a) => a.razorpay_payment_id)?.razorpay_payment_id ?? null;
+      }
     }
     if (codBillReduced) {
       const { error: historyErr } = await supabaseAdmin.from('order_status_history').insert({
@@ -1077,7 +1081,7 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
   // online refund to process"), even though the money is sitting right
   // there in the customer's wallet balance and just needs crediting back.
   const isWalletPaid = order?.payment_method === 'wallet' && PAID_LIKE_PAYMENT_STATUSES.has(String(order?.payment_status || ''));
-  const isRefundEligible = isOnlinePaid || isWalletPaid;
+  const isRefundEligible = isOnlinePaid || isWalletPaid || addOnOwed > 0;
   const writtenOffIds = lineItems.map((li) => li.id);
 
   const { error: notifErr } = await supabaseAdmin.from('admin_notifications').insert({
@@ -1089,7 +1093,9 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
       : order?.payment_method === 'cod' && !nothingLeft && !codBillReduced
         ? 'Item unavailable — rider must collect less'
         : 'Item unavailable — nothing to refund',
-    message: isRefundEligible
+    message: addOnOwed > 0
+      ? `Order ${order?.order_code || orderId}: ${writtenOffIds.length} item(s) unavailable at every store within ${REALLOCATION_MAX_RADIUS_KM}km. ₹${takenOffBill.toFixed(2)} was taken off the bill, but ₹${addOnOwed.toFixed(2)} of it was already paid online and needs a refund.`
+      : isRefundEligible
       ? `Order ${order?.order_code || orderId}: ${writtenOffIds.length} item(s) unavailable at every store within ${REALLOCATION_MAX_RADIUS_KM}km. ₹${refundAmount.toFixed(2)} needs a refund.`
       : order?.payment_method === 'cod'
         ? `Order ${order?.order_code || orderId}: ${writtenOffIds.length} item(s) unavailable at every store within ${REALLOCATION_MAX_RADIUS_KM}km. Cash on delivery — ${nothingLeft ? 'nothing is left of the order, so there is nothing to collect' : codBillReduced ? `₹${takenOffBill.toFixed(2)} was taken off the bill` : `the bill could NOT be reduced automatically; collect ₹${refundAmount.toFixed(2)} less`}.`
@@ -1098,8 +1104,9 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
       order_id: orderId,
       item_ids: writtenOffIds,
       items: lineItems.map((li) => ({ id: li.id, name: li.product_name, unit_price: li.unit_price, quantity: li.quantity })),
-      refund_amount: refundAmount,
-      payment_id: order?.razorpay_payment_id || null,
+      refund_amount: addOnOwed > 0 ? addOnOwed : refundAmount,
+      payment_id: addOnOwed > 0 ? addOnPaymentId : order?.razorpay_payment_id || null,
+      ...(addOnOwed > 0 ? { reason: 'addon_item_unavailable' } : {}),
       refund_method: isWalletPaid ? 'wallet' : 'razorpay',
       refund_eligible: isRefundEligible,
       cod_bill_reduced: codBillReduced,
@@ -1948,7 +1955,7 @@ export async function cancelIfPaymentAbandoned(orderId: string, customerId: stri
   if (!Number.isFinite(placedAt) || Date.now() - placedAt < UNPAID_ORDER_TTL_MS) return;
 
   try {
-    await databaseService.cancelOrder(orderId);
+    await databaseService.cancelOrder(orderId, { reason: 'Cancelled automatically — payment was not completed' });
   } catch (err) {
     // Throws if a delivery partner is already assigned or the order reached
     // a terminal state between the check above and now — either way it's no

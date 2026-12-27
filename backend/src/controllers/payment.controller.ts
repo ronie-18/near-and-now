@@ -5,6 +5,7 @@ import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { addToRefunded, claimRefund, releaseRefundClaim } from '../services/refundLedger.js';
+import { isAddOnRefund, payAddOnRefund } from '../services/addOnRefunds.js';
 
 export class PaymentController {
   // Create payment order (for online payment)
@@ -350,6 +351,29 @@ export class PaymentController {
         const { error } = await supabaseAdmin.from('admin_notifications').update({ data: { ...data, resolved: false } }).eq('id', notificationId);
         if (error) console.error('resolveItemRefund: could not release claim:', error, { notificationId });
       };
+
+      // Money paid for add-on items: held in the add-on's own payment, and
+      // not limited by what is left of the order's bill (B64, B65).
+      if (isAddOnRefund(data.reason)) {
+        const asked = Number(data.refund_amount || 0);
+        let refunded: number;
+        try {
+          refunded = asked > 0 ? await payAddOnRefund(data) : 0;
+        } catch (err) {
+          await releaseClaim();
+          throw err;
+        }
+        const left = Math.round((asked - refunded) * 100) / 100;
+        const done = left <= 0.01;
+        if (refunded <= 0) { await releaseClaim(); return res.status(409).json({ error: 'The refund did not go through, or this money was already refunded. Check the order and the payment in Razorpay.' }); }
+        const { error: doneErr } = await supabaseAdmin
+          .from('admin_notifications')
+          .update({ data: done ? { ...data, resolved: true, resolved_at: new Date().toISOString() } : { ...data, refund_amount: left, resolved: false } })
+          .eq('id', notificationId);
+        if (doneErr) console.error('resolveItemRefund: add-on refund made but its notice was not updated:', doneErr, { notificationId, refunded });
+        if (!done) return res.status(409).json({ error: `₹${refunded.toFixed(2)} was refunded. ₹${left.toFixed(2)} did not go through: reload and try again.` });
+        return res.json({ success: true, refund_method: 'razorpay' });
+      }
 
       const { data: order } = await supabaseAdmin
         .from('customer_orders')

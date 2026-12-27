@@ -11,6 +11,7 @@ import { istDateString } from '../utils/istDate.js';
 import { CUSTOMER_ORDER_SELECT, UNASSIGNED_ONLY, withAllOrderLines } from '../utils/orderLines.js';
 import { getLoosePricesNear } from './loosePrices.service.js';
 import { addToRefunded, claimRefund, releaseRefundClaim } from './refundLedger.js';
+import { readPaidAddOns, reportFailedAddOnRefund, type PaidAddOn } from './addOnRefunds.js';
 import type {
   CustomerSavedAddress,
   Store,
@@ -425,13 +426,9 @@ export class DatabaseService {
     const mainIsPaid =
       customerOrder?.payment_status === 'paid' || customerOrder?.payment_status === 'partially_refunded';
 
-    const { data: paidAdditions, error: additionsErr } = await supabaseAdmin
-      .from('order_addition_requests')
-      .select('razorpay_payment_id, subtotal_amount')
-      .eq('customer_order_id', orderId)
-      .eq('status', 'paid');
+    const { data: paidAdditions, error: additionsErr } = await readPaidAddOns(orderId);
     if (additionsErr) console.error('refundWhatIsOwed: could not read paid add-ons (they will not be refunded automatically):', additionsErr, { orderId });
-    const additionLegs = ((paidAdditions || []) as Array<{ razorpay_payment_id: string | null; subtotal_amount: number | string }>)
+    const additionLegs = ((paidAdditions || []) as PaidAddOn[])
       .filter((a) => !!a.razorpay_payment_id)
       .map((a) => ({ paymentId: a.razorpay_payment_id as string, captured: Number(a.subtotal_amount) || 0 }));
     const additionsTotal = additionLegs.reduce((sum, l) => sum + l.captured, 0);
@@ -520,8 +517,13 @@ export class DatabaseService {
           }
         }
       }
+      // On a cash order whatever was refunded before came out of the add-ons,
+      // oldest first: ask each payment only for what it still holds.
+      let alreadyBack = mainIsPaid ? 0 : alreadyRefunded;
       for (const leg of additionLegs) {
-        await refundLeg(leg.paymentId, leg.captured);
+        const back = Math.min(leg.captured, alreadyBack);
+        alreadyBack -= back;
+        await refundLeg(leg.paymentId, leg.captured - back);
       }
 
       const gatewayRefunded = Math.round((refundedNow - walletBooked) * 100) / 100;
@@ -544,6 +546,14 @@ export class DatabaseService {
           console.error('CRITICAL: refund succeeded but failed to mark order as refunded (double-refund risk):', { orderId, gatewayRefunded });
         }
       }
+      // A paid order still owed money is on the admins' "Refunds owed" list. A cash order never is, so a failed
+      // refund of its add-ons was only ever in the server log (B65).
+      if (!mainIsPaid && toRefund > 0.01) {
+        await reportFailedAddOnRefund({
+          reason: 'addon_after_cancel', key: orderId, orderId,
+          amount: Math.round(toRefund * 100) / 100, paymentId: additionLegs[0]?.paymentId ?? null,
+        });
+      }
     }
     return refundedNow;
   }
@@ -555,13 +565,22 @@ export class DatabaseService {
    * only once the stored refund covers the whole order: if any of it failed,
    * the notice stays open. Moves no money.
    */
-  private async closeItemRefundNotices(orderId: string, order: any): Promise<void> {
-    if (order?.payment_status !== 'paid' && order?.payment_status !== 'partially_refunded') return;
+  private async closeItemRefundNotices(orderId: string, order: any, refundedNow: number): Promise<void> {
+    const paid = order?.payment_status === 'paid' || order?.payment_status === 'partially_refunded';
+    // A cash order holds money only if add-ons were paid online.
+    if (!paid && refundedNow <= 0) return;
     try {
       const { data: now, error: orderErr } = await supabaseAdmin
         .from('customer_orders').select('total_amount, refunded_amount').eq('id', orderId).maybeSingle();
       if (orderErr) throw orderErr;
-      if (!now || Number(now.total_amount || 0) - Number(now.refunded_amount || 0) > 0.01) return;
+      if (!now) return;
+      let held = Number(now.total_amount || 0);
+      if (!paid) {
+        const { data: addOns, error: addOnsErr } = await readPaidAddOns(orderId);
+        if (addOnsErr) throw addOnsErr;
+        held = ((addOns || []) as PaidAddOn[]).reduce((sum, a) => sum + (Number(a.subtotal_amount) || 0), 0);
+      }
+      if (held - Number(now.refunded_amount || 0) > 0.01) return;
 
       const { data: open, error: openErr } = await supabaseAdmin
         .from('admin_notifications')
@@ -601,7 +620,7 @@ export class DatabaseService {
     if (!order) throw new AppError('Order not found', 404);
     if (order.status !== 'order_cancelled') throw new AppError('Only a cancelled order can be refunded here. Cancel the order to refund it.', 409);
     const refunded = await this.refundWhatIsOwed(orderId, order, reason);
-    await this.closeItemRefundNotices(orderId, order);
+    await this.closeItemRefundNotices(orderId, order, refunded);
     const { data: after } = await supabaseAdmin.from('customer_orders').select('payment_status, refunded_amount, total_amount').eq('id', orderId).maybeSingle();
     if (refunded > 0) {
       const { error: historyErr } = await supabaseAdmin.from('order_status_history').insert({
@@ -619,7 +638,7 @@ export class DatabaseService {
    * updateOrderStatus): it cancels even when a rider already has the order,
    * and tells that rider. Customer and automatic cancels never pass it.
    */
-  async cancelOrder(orderId: string, opts: { reason?: string; allowDriverAssigned?: boolean; noShopCouldTakeIt?: boolean } = {}) {
+  async cancelOrder(orderId: string, opts: { reason?: string; allowDriverAssigned?: boolean; noShopCouldTakeIt?: boolean; cancelledBy?: 'customer' | 'admin' } = {}) {
     console.log('Attempting to cancel order:', orderId, opts.reason ? `(${opts.reason})` : '');
 
     // The database state change is one atomic Postgres function now
@@ -650,8 +669,8 @@ export class DatabaseService {
     // a cash-on-delivery order can carry add-ons paid online, and gating the
     // whole block on payment_status 'paid' (which a COD order never is) kept
     // that money on cancellation. (2026-10-04 review follow-up)
-    await this.refundWhatIsOwed(orderId, customerOrder, opts.reason);
-    await this.closeItemRefundNotices(orderId, customerOrder);
+    const refundedNow = await this.refundWhatIsOwed(orderId, customerOrder, opts.reason);
+    await this.closeItemRefundNotices(orderId, customerOrder, refundedNow);
 
     // cancel_customer_order() writes no order_status_history row, so the
     // customer's timeline was missing the cancellation. (2026-10-04 audit)
@@ -679,7 +698,7 @@ export class DatabaseService {
       const storeIds = cancelledStoreIds;
       await Promise.all(
         storeIds.map((storeId) =>
-          notificationService.notifyShopkeeperOrderCancelled(storeId, orderId, customerOrder?.order_code || orderId)
+          notificationService.notifyShopkeeperOrderCancelled(storeId, orderId, customerOrder?.order_code || orderId, opts.cancelledBy)
         )
       );
     } catch (notifyErr) {

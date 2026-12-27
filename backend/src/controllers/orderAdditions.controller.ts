@@ -6,6 +6,7 @@ import { sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { getLoosePricesNear } from '../services/loosePrices.service.js';
 import { PLACEMENT_RADIUS_KM } from '../services/storeAllocation.service.js';
+import { isAddOnRefundOutstanding, reportFailedAddOnRefund } from '../services/addOnRefunds.js';
 
 // The customer-facing confirmation screen's own countdown is 30s
 // (ADD_MORE_WINDOW_SECONDS in nearandnowcustomerapp); this is a server-side
@@ -270,18 +271,19 @@ export async function createAdditionPayment(req: Request, res: Response) {
       return res.status(400).json({ success: false, error: 'No items to add.' });
     }
 
-    // A pending request already has a live Razorpay order backing it — don't
-    // create a second one for the same customer_order (e.g. a screen remount
-    // re-firing the confirmation screen's once-only effect, or two sessions
-    // on the same account). Reject rather than silently double-charging;
-    // the normal single-attempt path never reaches this branch.
+    // A pending request already has a live Razorpay order backing it — never
+    // create a second one for the same customer_order: the customer could pay
+    // both. The usual way here is closing the payment sheet and tapping Pay
+    // again, which gets the same Razorpay order back below (B67); that one can
+    // only be paid once. Without a Razorpay order yet, another call is still
+    // opening it.
     const { data: existingPending } = await supabaseAdmin
       .from('order_addition_requests')
-      .select('id')
+      .select('id, razorpay_order_id, subtotal_amount')
       .eq('customer_order_id', orderId)
       .eq('status', 'pending')
       .maybeSingle();
-    if (existingPending) {
+    if (existingPending && !existingPending.razorpay_order_id) {
       return res.status(409).json({ success: false, error: 'An add-items payment for this order is already in progress.' });
     }
 
@@ -293,6 +295,29 @@ export async function createAdditionPayment(req: Request, res: Response) {
     const subtotalAmount = trustedItems.reduce((sum, it) => sum + it.subtotal, 0);
     if (subtotalAmount <= 0) {
       return res.status(400).json({ success: false, error: 'No items to add.' });
+    }
+
+    if (existingPending) {
+      const samePrice = Math.round(Number(existingPending.subtotal_amount) * 100) === Math.round(subtotalAmount * 100);
+      // The Razorpay order's amount is fixed, and the first payment may still land.
+      if (!samePrice) {
+        return res.status(409).json({ success: false, error: 'A payment for different extra items is still open on this order. Put those items back to finish it, or place a new order.' });
+      }
+      // Shops may have answered since: keep the lines as they resolve now.
+      const { data: kept, error: keepErr } = await supabaseAdmin
+        .from('order_addition_requests')
+        .update({ items: trustedItems })
+        .eq('id', existingPending.id)
+        .eq('status', 'pending')
+        .select('id');
+      if (keepErr) throw keepErr;
+      if (!kept?.length) return res.status(409).json({ success: false, error: 'This payment has just been settled. Check your order.' });
+      return res.json({
+        success: true,
+        request_id: existingPending.id,
+        subtotal_amount: subtotalAmount,
+        ...paymentService.additionCheckout(existingPending.razorpay_order_id, Math.round(subtotalAmount * 100)),
+      });
     }
 
     const { data: request, error: insertErr } = await supabaseAdmin
@@ -311,11 +336,23 @@ export async function createAdditionPayment(req: Request, res: Response) {
       throw insertErr;
     }
 
-    const paymentOrder = await paymentService.createAdditionPaymentOrder({
-      additionRequestId: request.id,
-      customerOrderId: orderId,
-      amount: subtotalAmount,
-    });
+    // The app never gets a Razorpay order from a call that fails here, so nobody
+    // can pay it: close the request, or it blocks the next tap (B67).
+    const closeUnpayable = async () => {
+      const { error } = await supabaseAdmin.from('order_addition_requests').update({ status: 'failed' }).eq('id', request.id).eq('status', 'pending');
+      if (error) console.error('createAdditionPayment: could not close the unpayable request:', error, { requestId: request.id });
+    };
+    let paymentOrder: Awaited<ReturnType<typeof paymentService.createAdditionPaymentOrder>>;
+    try {
+      paymentOrder = await paymentService.createAdditionPaymentOrder({
+        additionRequestId: request.id,
+        customerOrderId: orderId,
+        amount: subtotalAmount,
+      });
+    } catch (err) {
+      await closeUnpayable();
+      throw err;
+    }
 
     // Checked and thrown — verifyAdditionPayment (below) later compares the
     // client-submitted razorpay_order_id against this exact stored value. A
@@ -329,6 +366,7 @@ export async function createAdditionPayment(req: Request, res: Response) {
       .eq('id', request.id);
     if (linkErr) {
       console.error('createAdditionPayment: failed to persist razorpay_order_id:', linkErr, { requestId: request.id });
+      await closeUnpayable();
       throw linkErr;
     }
 
@@ -393,7 +431,7 @@ async function refundFailedAddition(
     console.error('[ADD-ITEMS] could not mark request failed:', failErr, { requestId: request.id });
   } else if (!closed?.length) {
     console.log('[ADD-ITEMS] request already closed by the other settle path — not refunding twice', { requestId: request.id });
-    return true;
+    return !(await isAddOnRefundOutstanding(request.id));
   }
 
   if (amount <= 0) return false;
@@ -403,6 +441,9 @@ async function refundFailedAddition(
   } catch (err) {
     console.error('CRITICAL [ADD-ITEMS] add-on payment captured but refund failed — refund manually:', err, {
       requestId: request.id, orderId: request.customer_order_id, razorpayPaymentId, amount, reasonCode,
+    });
+    await reportFailedAddOnRefund({
+      reason: 'addon_not_added', key: request.id, orderId: request.customer_order_id, amount, paymentId: razorpayPaymentId,
     });
     return false;
   }
@@ -552,7 +593,8 @@ export async function verifyAdditionPayment(req: Request, res: Response) {
     }
     if (settledByWebhook) {
       if (request.status === 'paid') return res.json({ success: true });
-      return res.status(409).json({ success: false, error: failedAdditionMessage(true, Number(request.subtotal_amount) || 0) });
+      const refunded = !(await isAddOnRefundOutstanding(request.id));
+      return res.status(409).json({ success: false, error: failedAdditionMessage(refunded, Number(request.subtotal_amount) || 0) });
     }
 
     // Validate amount before capturing — capturing is a one-way action; doing it

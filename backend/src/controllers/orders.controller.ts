@@ -432,6 +432,7 @@ export class OrdersController {
         const cancelled = await databaseService.cancelOrder(orderId, {
           reason: notes ? `Cancelled by admin: ${notes}` : 'Cancelled by admin',
           allowDriverAssigned: true,
+          cancelledBy: 'admin',
         });
         return res.json({ success: true, order: cancelled });
       }
@@ -526,7 +527,7 @@ export class OrdersController {
           code: 'DRIVER_ASSIGNED',
         });
       }
-      const order = await databaseService.cancelOrder(orderId);
+      const order = await databaseService.cancelOrder(orderId, { cancelledBy: 'customer' });
       res.json({
         success: true,
         message: 'Order cancelled successfully',

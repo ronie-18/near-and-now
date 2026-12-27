@@ -208,7 +208,7 @@ describe('customer cancel: until a rider is assigned', () => {
   it.each(['pending_at_store', 'store_accepted', 'preparing_order', 'ready_for_pickup'])('allowed at %s with no rider', async (status) => {
     const { res, cancelOrder } = await cancel({ status, assigned_driver_id: null });
     expect((res.body as any).success).toBe(true);
-    expect(cancelOrder).toHaveBeenCalledWith('o1');
+    expect(cancelOrder).toHaveBeenCalledWith('o1', { cancelledBy: 'customer' });
   });
 
   it.each(['delivery_partner_assigned', 'picking_up', 'order_picked_up', 'in_transit'])('refused at %s', async (status) => {
