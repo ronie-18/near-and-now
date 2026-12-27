@@ -549,6 +549,48 @@ export class DatabaseService {
   }
 
   /**
+   * Cancelling a paid order sends everything back, including what was paid for
+   * items no shop had. Their "Item unavailable — refund needed" notices then
+   * asked admins for a refund already made (B62). They are closed here, but
+   * only once the stored refund covers the whole order: if any of it failed,
+   * the notice stays open. Moves no money.
+   */
+  private async closeItemRefundNotices(orderId: string, order: any): Promise<void> {
+    if (order?.payment_status !== 'paid' && order?.payment_status !== 'partially_refunded') return;
+    try {
+      const { data: now, error: orderErr } = await supabaseAdmin
+        .from('customer_orders').select('total_amount, refunded_amount').eq('id', orderId).maybeSingle();
+      if (orderErr) throw orderErr;
+      if (!now || Number(now.total_amount || 0) - Number(now.refunded_amount || 0) > 0.01) return;
+
+      const { data: open, error: openErr } = await supabaseAdmin
+        .from('admin_notifications')
+        .select('id, data')
+        .eq('type', 'refund_required')
+        .eq('data->>order_id', orderId)
+        .eq('data->>resolved', 'false');
+      if (openErr) throw openErr;
+      for (const notice of (open || []) as Array<{ id: string; data: Record<string, any> }>) {
+        // A second or late payment (no items) is not part of this refund.
+        if (!notice.data?.item_ids?.length) continue;
+        // Guarded on resolved: an admin may be refunding from it right now.
+        const { error: closeErr } = await supabaseAdmin
+          .from('admin_notifications')
+          .update({
+            title: 'Order cancelled — already refunded',
+            message: `Order ${order.order_code || orderId}: ${notice.data.item_ids.length} item(s) were unavailable at every nearby store. The order was then cancelled and everything paid for it was refunded. Nothing to do.`,
+            data: { ...notice.data, resolved: true, resolved_at: new Date().toISOString(), refunded_with_order: true },
+          })
+          .eq('id', notice.id)
+          .eq('data->>resolved', 'false');
+        if (closeErr) throw closeErr;
+      }
+    } catch (err) {
+      console.error('closeItemRefundNotices: the "refund needed" notice stays open although the order is refunded (non-fatal):', err, { orderId });
+    }
+  }
+
+  /**
    * Admin retry of a cancelled order's refund (the order shows as cancelled
    * and still paid). Only for cancelled orders: a live order is refunded by
    * cancelling it.
@@ -559,6 +601,7 @@ export class DatabaseService {
     if (!order) throw new AppError('Order not found', 404);
     if (order.status !== 'order_cancelled') throw new AppError('Only a cancelled order can be refunded here. Cancel the order to refund it.', 409);
     const refunded = await this.refundWhatIsOwed(orderId, order, reason);
+    await this.closeItemRefundNotices(orderId, order);
     const { data: after } = await supabaseAdmin.from('customer_orders').select('payment_status, refunded_amount, total_amount').eq('id', orderId).maybeSingle();
     if (refunded > 0) {
       const { error: historyErr } = await supabaseAdmin.from('order_status_history').insert({
@@ -608,6 +651,7 @@ export class DatabaseService {
     // whole block on payment_status 'paid' (which a COD order never is) kept
     // that money on cancellation. (2026-10-04 review follow-up)
     await this.refundWhatIsOwed(orderId, customerOrder, opts.reason);
+    await this.closeItemRefundNotices(orderId, customerOrder);
 
     // cancel_customer_order() writes no order_status_history row, so the
     // customer's timeline was missing the cancellation. (2026-10-04 audit)
