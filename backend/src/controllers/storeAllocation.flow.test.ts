@@ -521,7 +521,7 @@ describe('reallocateMissingItems', () => {
       allocs: [{ store_id: 's-old', status: 'rejected', accepted_item_ids: [] }],
     });
     await reallocateMissingItems('o1', ['i1']);
-    expect(cancel).toHaveBeenCalledWith('o1', { reason: expect.stringContaining('no nearby store') });
+    expect(cancel).toHaveBeenCalledWith('o1', { reason: expect.stringContaining('no nearby store'), noShopCouldTakeIt: true });
     expect(fake.on('rpc:reallocate_items_to_store')).toHaveLength(0);
   });
 

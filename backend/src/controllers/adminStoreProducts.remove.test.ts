@@ -12,7 +12,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Request } from 'express';
 import { supabaseAdmin } from '../config/database.js';
 import { addStoreProduct, removeStoreProduct, updateStoreProductActive } from './adminStoreProducts.controller.js';
-import { updateProductActiveState } from './storeOwner.controller.js';
+import { updateProductActiveState, updateProductQuantity } from './storeOwner.controller.js';
 import { installFakeSupabase, mockRes, type Call } from '../test/fakeSupabase.js';
 
 type Row = { id: string; store_id: string; master_product_id: string; product_name: string; is_active: boolean; deleted_at: string | null };
@@ -85,6 +85,14 @@ describe('a product removed from a store', () => {
     await call(removeStoreProduct, { storeId: 's1', productId: 'rice' });
     expect(await call(updateProductActiveState, { productId: 'rice' }, { is_active: true })).toBe(404);
     expect(onSaleOldBuild()).toEqual(['oil', 'soap']);
+  });
+
+  it('B61: cannot have its stock changed from a shop phone with an old list; one still in the store can', async () => {
+    await call(removeStoreProduct, { storeId: 's1', productId: 'rice' });
+    expect(await call(updateProductQuantity, { productId: 'rice' }, { quantity: 7 })).toBe(404);
+    expect(rows.find((r) => r.id === 'rice')).not.toHaveProperty('quantity');
+    expect(await call(updateProductQuantity, { productId: 'oil' }, { quantity: 7 })).toBe(200);
+    expect(rows.find((r) => r.id === 'oil')).toMatchObject({ quantity: 7, in_stock: true });
   });
 });
 

@@ -23,6 +23,7 @@ import { hasPermission } from '../../services/adminAuthService';
 import { notifyAdminAction } from '../../services/adminService';
 import { exportToCsv } from '../../utils/csvExport';
 import { apiUrl } from '../../utils/apiBase';
+import { fetchIdsWithoutAlerts } from '../../utils/alertReach';
 import { formatDate, formatDateTime } from '../../utils/format';
 import { useToast } from '../../context/ToastContext';
 import IdCell from '../../components/admin/IdCell';
@@ -163,6 +164,8 @@ const DeliveryPage = () => {
   const [approverNames, setApproverNames] = useState<Record<string, string>>({});
   const [deleteLoading, setDeleteLoading] = useState<string | null>(null);
   const [pendingUpiByRider, setPendingUpiByRider] = useState<Record<string, string>>({});
+  // Approved riders no order alert can reach (B58); null until known.
+  const [withoutAlerts, setWithoutAlerts] = useState<Set<string> | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [bulkApproving, setBulkApproving] = useState(false);
 
@@ -287,6 +290,8 @@ const DeliveryPage = () => {
     // stale — clear it rather than leaving it until the admin dismisses it.
     setError(null);
     loadedOnceRef.current = true;
+    // Not awaited: an extra, and it never throws.
+    void fetchIdsWithoutAlerts('riders').then(setWithoutAlerts);
     // Three independent reads — run them together instead of serially.
     await Promise.all([
       refreshDocsUpdatedAt(),
@@ -677,6 +682,7 @@ const DeliveryPage = () => {
         { header: 'Online', value: (p: PartnerData) => (p.is_online ? 'Yes' : 'No') },
         { header: 'Status', value: (p: PartnerData) => p.status },
         { header: 'Approved', value: (p: PartnerData) => (p.is_approved ? 'Yes' : 'No') },
+        { header: 'Gets Order Alerts', value: (p: PartnerData) => (withoutAlerts && p.is_approved ? (withoutAlerts.has(p.user_id) ? 'No' : 'Yes') : '') },
         { header: 'Approved On', value: (p: PartnerData) => p.approved_at ?? '' },
         { header: 'Joined', value: (p: PartnerData) => p.created_at },
         { header: 'ID', value: (p: PartnerData) => p.user_id },
@@ -1029,6 +1035,11 @@ const DeliveryPage = () => {
                                 />
                               </Tooltip>
                               <StatusBadge kind="generic" value={partner.is_online ? 'online' : 'offline'} />
+                              {withoutAlerts?.has(partner.user_id) && (
+                                <Badge tone="danger" dot title="This rider's phone is not registered for notifications, so no order alert can reach it. Ask them to open the rider app and allow notifications.">
+                                  No order alerts
+                                </Badge>
+                              )}
                             </div>
                           )}
                         </Td>

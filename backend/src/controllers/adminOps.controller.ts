@@ -394,3 +394,30 @@ export async function search(req: Request, res: Response) {
     return sendError(res, 'adminOps.search', 'Could not search', error, undefined, { success: false });
   }
 }
+
+/**
+ * Approved shops / riders whose phone has never registered for alerts (B58).
+ * An order offered to them sends no notification at all, and nobody could see
+ * it: the panel cannot read the token column, by design. Ids only, never a token.
+ */
+export async function storesWithoutAlerts(_req: Request, res: Response) {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('stores').select('id').is('expo_push_token', null).is('deleted_at', null).eq('is_approved', true);
+    if (error) throw error;
+    return res.json({ ids: (data ?? []).map((s: { id: string }) => s.id) });
+  } catch (error) {
+    return sendError(res, 'adminOps.storesWithoutAlerts', 'Could not check which stores get alerts', error);
+  }
+}
+
+export async function ridersWithoutAlerts(_req: Request, res: Response) {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('delivery_partners').select('user_id').is('expo_push_token', null).is('deleted_at', null).eq('is_approved', true);
+    if (error) throw error;
+    return res.json({ ids: (data ?? []).map((r: { user_id: string }) => r.user_id) });
+  } catch (error) {
+    return sendError(res, 'adminOps.ridersWithoutAlerts', 'Could not check which riders get alerts', error);
+  }
+}

@@ -840,6 +840,16 @@ export class NotificationService {
     );
   }
 
+  /** No shop could take any of it: the one message for this cancellation, with the reason (B60). */
+  async notifyCustomerNoShopAvailable(orderId: string) {
+    await this.notifyCustomerByOrderId(
+      orderId,
+      'Order Cancelled',
+      'No nearby shop could take your order, so it was cancelled. If you paid for it, the money will be refunded.',
+      'order_cancelled'
+    );
+  }
+
   private async sendRiderAssignedNotification(orderId: string) {
     await this.notifyCustomerByOrderId(orderId, 'Delivery Partner Assigned', 'A delivery partner has been assigned to your order.', 'rider_assigned');
   }

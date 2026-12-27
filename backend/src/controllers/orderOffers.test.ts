@@ -201,7 +201,8 @@ describe('answering an offer', () => {
     await vi.waitFor(() => expect(fake.on('rpc:finalize_order_if_ready')).toHaveLength(1));
     const writeOff = fake.on('order_items', 'update').find((u) => (u.payload as { item_status: string }).item_status === 'unavailable')!;
     expect(hasFilter(writeOff, 'in', 'id', ['i2'])).toBe(true);
-    expect(fake.on('admin_notifications', 'insert')[0].payload).toMatchObject({ type: 'refund_required' });
+    // An unpaid cash order: the admin is told, but not asked for a refund (B59).
+    expect(fake.on('admin_notifications', 'insert')[0].payload).toMatchObject({ type: 'items_unavailable' });
   });
 });
 

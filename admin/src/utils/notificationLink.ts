@@ -11,6 +11,7 @@ export function getNotificationLink(type: string, data: Record<string, any> | nu
   switch (type) {
     case 'new_order':
     case 'refund_required':
+    case 'items_unavailable':
     // B26: an order ready for pickup that no rider has taken.
     case 'order_waiting_for_rider':
       return d.order_id ? `/orders/${d.order_id}` : '/orders';

@@ -931,8 +931,10 @@ async function handleStoreDeclined(orderId: string, itemIds: string[]) {
 // Only items that are STILL waiting for a store are written off: a concurrent
 // reallocation (another process, or the sweep) may have placed some of them since
 // the caller planned.
-async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]) {
-  if (!itemIds.length) return;
+// Returns the names of the items written off: the caller tells the customer once
+// it knows whether the order goes on (settleAndTellCustomer).
+async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]): Promise<string[]> {
+  if (!itemIds.length) return [];
 
   const { data: stillWaiting, error: waitingErr } = await supabaseAdmin
     .from('order_items')
@@ -942,10 +944,10 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
     .neq('item_status', 'unavailable');
   if (waitingErr) {
     console.error('flagUnresolvableItemsForRefund: could not re-read waiting items (left pending for the sweep):', waitingErr, { orderId });
-    return;
+    return [];
   }
   const ids = (stillWaiting || []).map((i: any) => i.id as string);
-  if (!ids.length) return;
+  if (!ids.length) return [];
 
   // A normal outcome (no shop nearby has the item), not a fault: a warning, so
   // it stays out of the production error feed. Admin is told below (refund /
@@ -964,10 +966,10 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
     .select('id, product_name, unit_price, quantity');
   if (markErr) {
     console.error('flagUnresolvableItemsForRefund: failed to mark items unavailable (left pending for the sweep):', markErr, { orderId, ids });
-    return;
+    return [];
   }
   const lineItems = (writtenOff || []) as Array<{ id: string; product_name: string; unit_price: number; quantity: number }>;
-  if (!lineItems.length) return;
+  if (!lineItems.length) return [];
 
   // Per-store subtotals exclude written-off items (display/accounting only).
   const { error: subtotalErr } = await supabaseAdmin.rpc('recompute_store_order_subtotals', { p_order_id: orderId });
@@ -1079,8 +1081,14 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
   const writtenOffIds = lineItems.map((li) => li.id);
 
   const { error: notifErr } = await supabaseAdmin.from('admin_notifications').insert({
-    type: 'refund_required',
-    title: 'Item unavailable — refund needed',
+    // B59: 'refund_required' only when somebody is owed money. Unpaid cash
+    // orders used it too, so the panel asked for refunds nobody was owed.
+    type: isRefundEligible ? 'refund_required' : 'items_unavailable',
+    title: isRefundEligible
+      ? 'Item unavailable — refund needed'
+      : order?.payment_method === 'cod' && !nothingLeft && !codBillReduced
+        ? 'Item unavailable — rider must collect less'
+        : 'Item unavailable — nothing to refund',
     message: isRefundEligible
       ? `Order ${order?.order_code || orderId}: ${writtenOffIds.length} item(s) unavailable at every store within ${REALLOCATION_MAX_RADIUS_KM}km. ₹${refundAmount.toFixed(2)} needs a refund.`
       : order?.payment_method === 'cod'
@@ -1100,11 +1108,26 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
   });
   if (notifErr) console.error('flagUnresolvableItemsForRefund: failed to write admin refund notification:', notifErr, { orderId, writtenOffIds });
 
-  // The customer was never told before — their tracking screen just showed
-  // fewer items. Best-effort.
-  runInBackground('notifyCustomerItemsUnavailable', () =>
-    notificationService.notifyCustomerItemsUnavailable(orderId, lineItems.map((li) => li.product_name))
-  );
+  return lineItems.map((li) => li.product_name);
+}
+
+/**
+ * Settle the order, then tell the customer which items were dropped, unless
+ * that just cancelled the order: its cancellation message says no shop could
+ * take it, and "removed from your order" seconds earlier only confused (B60).
+ * If settling fails the customer is still told about the items.
+ */
+async function settleAndTellCustomer(orderId: string, droppedNames: string[]) {
+  let cancelled = false;
+  try {
+    cancelled = await settleOrderAfterReallocation(orderId);
+  } finally {
+    if (droppedNames.length && !cancelled) {
+      runInBackground('notifyCustomerItemsUnavailable', () =>
+        notificationService.notifyCustomerItemsUnavailable(orderId, droppedNames)
+      );
+    }
+  }
 }
 
 /**
@@ -1260,11 +1283,8 @@ async function reallocateMissingItemsLocked(orderId: string, itemIds: string[]) 
   }
 
   const unplaced = [...unresolvable, ...remaining.map((i) => i.key)];
-  if (unplaced.length) {
-    await flagUnresolvableItemsForRefund(orderId, unplaced);
-  }
-
-  await settleOrderAfterReallocation(orderId);
+  const dropped = await flagUnresolvableItemsForRefund(orderId, unplaced);
+  await settleAndTellCustomer(orderId, dropped);
 }
 
 /**
@@ -1274,9 +1294,10 @@ async function reallocateMissingItemsLocked(orderId: string, itemIds: string[]) 
  * fulfil any part of this order — cancel it (refund, coupon release and
  * notifications via databaseService.cancelOrder) instead of leaving it at
  * 'pending_at_store' forever, which is where such orders used to sit.
+ * Returns whether the order is cancelled now.
  */
-async function settleOrderAfterReallocation(orderId: string) {
-  if (await finalizeIfAllResolved(orderId)) return;
+async function settleOrderAfterReallocation(orderId: string): Promise<boolean> {
+  if (await finalizeIfAllResolved(orderId)) return false;
 
   const [{ data: allocs, error: allocsErr }, { data: order, error: orderErr }] = await Promise.all([
     supabaseAdmin.from('order_store_allocations').select('status, accepted_item_ids').eq('order_id', orderId),
@@ -1284,9 +1305,12 @@ async function settleOrderAfterReallocation(orderId: string) {
   ]);
   if (allocsErr || orderErr) {
     console.error('settleOrderAfterReallocation: read failed:', allocsErr || orderErr, { orderId });
-    return;
+    return false;
   }
-  if (!order || !REALLOCATABLE_ORDER_STATUSES.has((order as any).status)) return;
+  if (!order) return false;
+  // Cancelled meanwhile (the customer): its own message has gone out.
+  if ((order as any).status === 'order_cancelled') return true;
+  if (!REALLOCATABLE_ORDER_STATUSES.has((order as any).status)) return false;
 
   const rows = (allocs || []) as Array<{ status: string; accepted_item_ids?: string[] | null }>;
   const anyPending = rows.some((a) => a.status === 'pending_acceptance');
@@ -1305,15 +1329,20 @@ async function settleOrderAfterReallocation(orderId: string) {
       .update({ status: 'store_accepted' })
       .eq('id', orderId)
       .eq('status', 'pending_at_store');
-    return;
+    return false;
   }
-  if (anyPending) return; // another store still has to answer
+  if (anyPending) return false; // another store still has to answer
 
   try {
-    await databaseService.cancelOrder(orderId, { reason: 'Cancelled automatically — no nearby store could fulfil any item' });
+    await databaseService.cancelOrder(orderId, {
+      reason: 'Cancelled automatically — no nearby store could fulfil any item',
+      noShopCouldTakeIt: true,
+    });
+    return true;
   } catch (err) {
     // A rider assignment or terminal state landed in between — leave as is.
     console.error('[settleOrderAfterReallocation] auto-cancel failed (order left as-is):', err, { orderId });
+    return false;
   }
 }
 
@@ -1354,11 +1383,11 @@ async function afterOfferResolution(r: OfferResolution) {
   if (r.state !== 'won' && r.state !== 'resolved') return;
   const orderId = r.order_id;
   await withOrderLock(orderId, async () => {
-    if (r.unplaced_item_ids?.length) await flagUnresolvableItemsForRefund(orderId, r.unplaced_item_ids);
+    const dropped = await flagUnresolvableItemsForRefund(orderId, r.unplaced_item_ids ?? []);
     if (r.assigned?.length) {
       runInBackground('order_confirmed notification', () => notificationService.sendOrderNotification(orderId, 'order_confirmed'));
     }
-    await settleOrderAfterReallocation(orderId);
+    await settleAndTellCustomer(orderId, dropped);
   });
 }
 

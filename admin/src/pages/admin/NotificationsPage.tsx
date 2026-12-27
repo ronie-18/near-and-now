@@ -13,6 +13,7 @@ import { getAdminClient } from '../../services/supabase';
 import { getCurrentAdmin } from '../../services/secureAdminAuth';
 import { hasPermission } from '../../services/adminAuthService';
 import { getNotificationLink } from '../../utils/notificationLink';
+import { asShownNotification } from '../../utils/notificationDisplay';
 import { docTypeLabel } from '../../utils/docLabels';
 import { formatCurrency, formatDateTime, formatNumber, timeAgo } from '../../utils/format';
 import { cn } from '../../utils/cn';
@@ -35,7 +36,7 @@ import {
  * header bell uses too, so both surfaces agree.
  */
 type KnownNotificationType =
-  | 'new_order' | 'order_delivered' | 'order_cancelled' | 'refund_required' | 'order_waiting_for_rider'
+  | 'new_order' | 'order_delivered' | 'order_cancelled' | 'refund_required' | 'items_unavailable' | 'order_waiting_for_rider'
   | 'new_user' | 'system' | 'product_updated' | 'store_added'
   | 'document_uploaded' | 'document_removed' | 'verification_submitted'
   | 'rider_document_uploaded' | 'rider_document_removed' | 'rider_verification_submitted'
@@ -75,6 +76,7 @@ const TYPE_ICON: Record<string, IconComponent> = {
   order_delivered: ShoppingBag,
   order_cancelled: ShoppingBag,
   refund_required: IndianRupee,
+  items_unavailable: ShoppingBag,
   order_waiting_for_rider: Truck,
   new_user: Users,
   system: AlertCircle,
@@ -102,7 +104,7 @@ const TYPE_ICON: Record<string, IconComponent> = {
 
 /** Every known type is filterable; grouped so the Select stays scannable. */
 const FILTER_GROUPS: { label: string; types: KnownNotificationType[] }[] = [
-  { label: 'Orders and payments', types: ['new_order', 'order_delivered', 'order_cancelled', 'refund_required', 'order_waiting_for_rider'] },
+  { label: 'Orders and payments', types: ['new_order', 'order_delivered', 'order_cancelled', 'refund_required', 'items_unavailable', 'order_waiting_for_rider'] },
   { label: 'Customers and support', types: ['new_user', 'support_message'] },
   {
     label: 'Stores',
@@ -419,7 +421,7 @@ const NotificationsPage = () => {
       // the page on a false "No notifications" empty state.
       if (error) throw error;
       if (!mountedRef.current || seq !== fetchSeqRef.current) return;
-      const rows = (data as AdminNotification[] | null) || [];
+      const rows = ((data as AdminNotification[] | null) || []).map(asShownNotification);
       setNotifications(rows);
       setHasMore(rows.length === rowCount);
       setLoadError(null);
@@ -458,7 +460,7 @@ const NotificationsPage = () => {
 
       if (error) throw error;
       if (!mountedRef.current) return;
-      const page = (data as AdminNotification[] | null) || [];
+      const page = ((data as AdminNotification[] | null) || []).map(asShownNotification);
       // Offset pagination over a live, append-heavy table: any row inserted
       // since the first page was fetched shifts every offset, so the next page
       // can repeat rows already in state (duplicate React keys, visibly

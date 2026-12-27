@@ -3,7 +3,7 @@ import { requireAdmin, requirePermission } from '../middleware/adminAuth.middlew
 import { getOverview, getOpenOrders, getMe, revokeOtherSessions, changeOwnPassword } from '../controllers/adminOverview.controller.js';
 import { getLiveMap, getLiveAnalytics, getLiveFeed } from '../controllers/adminLive.controller.js';
 import { getStoreDetail, getRiderDetail } from '../controllers/adminEntityDetail.controller.js';
-import { listOrders, getOrderDetail, refundOrder, listRiders, riderAction, search } from '../controllers/adminOps.controller.js';
+import { listOrders, getOrderDetail, refundOrder, listRiders, riderAction, search, storesWithoutAlerts, ridersWithoutAlerts } from '../controllers/adminOps.controller.js';
 
 const router = Router();
 
@@ -21,6 +21,9 @@ router.get('/orders/list', requireAdmin, requirePermission('orders.view'), listO
 router.get('/live/orders/:id', requireAdmin, requirePermission('orders.view'), getOrderDetail);
 router.post('/orders/:id/refund', requireAdmin, requirePermission('payments.edit'), refundOrder);
 router.get('/riders', requireAdmin, requirePermission('delivery_partners.view'), listRiders);
+// Shops and riders no notification can reach (B58).
+router.get('/stores/without-alerts', requireAdmin, requirePermission('store_verification.view'), storesWithoutAlerts);
+router.get('/riders/without-alerts', requireAdmin, requirePermission('delivery_partners.view'), ridersWithoutAlerts);
 router.post('/riders/:id/action', requireAdmin, requirePermission('delivery_partners.edit'), riderAction);
 router.get('/search', requireAdmin, requirePermission('dashboard.view'), search);
 // The signed-in admin's own account: no extra permission, it is theirs.

@@ -304,6 +304,8 @@ export async function updateProductQuantity(req: Request, res: Response) {
       .from('products')
       .update({ quantity, in_stock: quantity > 0, updated_at: new Date().toISOString() })
       .eq('id', productId)
+      // A stale list must not restock a removed product (B61).
+      .is('deleted_at', null)
       .select();
 
     if (error) {

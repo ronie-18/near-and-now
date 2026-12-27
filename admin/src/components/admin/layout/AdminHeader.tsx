@@ -21,6 +21,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { getAdminClient } from '../../../services/supabase';
 import { getAdminToken } from '../../../services/adminSession';
 import { getNotificationLink } from '../../../utils/notificationLink';
+import { asShownNotification } from '../../../utils/notificationDisplay';
 import { timeAgo } from '../../../utils/format';
 import { cn } from '../../../utils/cn';
 import { useToast } from '../../../context/ToastContext';
@@ -68,6 +69,7 @@ function notifIcon(type: string): NotifIcon {
     case 'order_delivered':
     case 'order_cancelled':
     case 'refund_required':
+    case 'items_unavailable':
       return ShoppingBag;
     case 'new_user':
       return User;
@@ -163,7 +165,7 @@ const AdminHeader = ({ onToggleSidebar, sidebarExpanded, sidebarId }: AdminHeade
         : null;
 
       const [listRes, unreadRes] = await Promise.all([listQuery, unreadQuery]);
-      if (listRes.data) setNotifications(listRes.data as DbNotification[]);
+      if (listRes.data) setNotifications((listRes.data as DbNotification[]).map(asShownNotification));
       if (unreadRes && !unreadRes.error && Array.isArray(unreadRes.data)) setServerUnread(unreadRes.data.length);
     } catch (err) {
       console.error('Failed to load notifications:', err);

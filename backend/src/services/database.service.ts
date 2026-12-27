@@ -576,7 +576,7 @@ export class DatabaseService {
    * updateOrderStatus): it cancels even when a rider already has the order,
    * and tells that rider. Customer and automatic cancels never pass it.
    */
-  async cancelOrder(orderId: string, opts: { reason?: string; allowDriverAssigned?: boolean } = {}) {
+  async cancelOrder(orderId: string, opts: { reason?: string; allowDriverAssigned?: boolean; noShopCouldTakeIt?: boolean } = {}) {
     console.log('Attempting to cancel order:', orderId, opts.reason ? `(${opts.reason})` : '');
 
     // The database state change is one atomic Postgres function now
@@ -630,7 +630,8 @@ export class DatabaseService {
     // cancelled order until their own screen happened to re-poll.
     try {
       const { notificationService } = await import('./notification.service.js');
-      await notificationService.sendOrderNotification(orderId, 'order_cancelled');
+      if (opts.noShopCouldTakeIt) await notificationService.notifyCustomerNoShopAvailable(orderId);
+      else await notificationService.sendOrderNotification(orderId, 'order_cancelled');
       const storeIds = cancelledStoreIds;
       await Promise.all(
         storeIds.map((storeId) =>

@@ -60,6 +60,7 @@ import { docTypeLabel } from '../../utils/docLabels';
 import { getAdminClient } from '../../services/supabase';
 import { getCurrentAdmin } from '../../services/secureAdminAuth';
 import { exportToCsv } from '../../utils/csvExport';
+import { fetchIdsWithoutAlerts } from '../../utils/alertReach';
 import { notifyAdminAction } from '../../services/adminService';
 import { gstinHint, isValidGstin } from '../../utils/gstin';
 
@@ -796,6 +797,8 @@ const StoresPage = () => {
   const [statFilter, setStatFilter] = useState<StatFilter>('all');
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [togglingActiveId, setTogglingActiveId] = useState<string | null>(null);
+  // Approved stores no order alert can reach (B58); null until known.
+  const [withoutAlerts, setWithoutAlerts] = useState<Set<string> | null>(null);
   const [deleteLoading, setDeleteLoading] = useState<string | null>(null);
   const [reviewingStore, setReviewingStore] = useState<StoreData | null>(null);
   const [docsUpdatedAt, setDocsUpdatedAt] = useState<Record<string, string>>({});
@@ -942,6 +945,8 @@ const StoresPage = () => {
       .order('created_at', { ascending: false });
     if (sbError) throw sbError;
     setStores(data || []);
+    // Not awaited: an extra, and it never throws.
+    void fetchIdsWithoutAlerts('stores').then(setWithoutAlerts);
     await refreshLastActivityAt();
     await refreshApproverNames(data || []);
   };
@@ -1062,6 +1067,8 @@ const StoresPage = () => {
       deleted: stores.filter(s => s.deleted_at).length,
     };
   }, [stores]);
+
+  const onlineWithoutAlerts = stores.filter((s) => !s.deleted_at && s.is_active && withoutAlerts?.has(s.id)).length;
 
   const filteredStores = useMemo(() => {
     return stores
@@ -1243,6 +1250,7 @@ const StoresPage = () => {
         { header: 'Address', value: (s: StoreData) => s.address ?? '' },
         { header: 'Online', value: (s: StoreData) => (s.is_active ? 'Yes' : 'No') },
         { header: 'Approved', value: (s: StoreData) => (s.is_approved ? 'Yes' : 'No') },
+        { header: 'Gets Order Alerts', value: (s: StoreData) => (withoutAlerts && s.is_approved ? (withoutAlerts.has(s.id) ? 'No' : 'Yes') : '') },
         { header: 'Approved On', value: (s: StoreData) => s.approved_at ?? '' },
         { header: 'Joined', value: (s: StoreData) => s.created_at },
         { header: 'ID', value: (s: StoreData) => s.id },
@@ -1377,6 +1385,13 @@ const StoresPage = () => {
           <StatCard label="Approved" value={showLoadError ? '—' : stats.approved} icon={CheckCircle} active={statFilter === 'approved'} onClick={() => setStatFilter('approved')} loading={loading} />
           <StatCard label="Deleted" value={showLoadError ? '—' : stats.deleted} icon={Trash2} active={statFilter === 'deleted'} onClick={() => setStatFilter('deleted')} loading={loading} />
         </StatGrid>
+
+        {onlineWithoutAlerts > 0 && (
+          <Alert tone="warning" title={`${onlineWithoutAlerts} online store${onlineWithoutAlerts === 1 ? '' : 's'} can't get order alerts`}>
+            Orders are offered to them, but no notification reaches their phone, so orders can time out and be cancelled. They are marked
+            &ldquo;No order alerts&rdquo; below. Ask each one to open the shopkeeper app and allow notifications.
+          </Alert>
+        )}
 
         {/* Stores list */}
         <Card>
@@ -1554,6 +1569,11 @@ const StoresPage = () => {
                                     />
                                   </Tooltip>
                                   <StatusBadge kind="generic" value={store.is_active ? 'online' : 'offline'} />
+                                  {withoutAlerts?.has(store.id) && (
+                                    <Badge tone="danger" dot title="This store's phone is not registered for notifications, so no order alert can reach it. Ask them to open the shopkeeper app and allow notifications.">
+                                      No order alerts
+                                    </Badge>
+                                  )}
                                 </div>
                               )}
                             </Td>
